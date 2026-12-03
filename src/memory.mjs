@@ -47,7 +47,7 @@ export class Memory {
     try {
       const candidateLimit = limit * 4;
       const { readiness, storeIdentity, rows: candidates } = await this.store.flatChunkCandidates(scope, lucene, candidateLimit);
-      requireThat(storeIdentity?.system === 'neo4j' && typeof storeIdentity.database_id === 'string' && storeIdentity.database_id.length > 0, 'search_failed');
+      if (storeIdentity?.system !== 'neo4j' || typeof storeIdentity.database_id !== 'string' || !storeIdentity.database_id.length) return unavailable('search_failed');
       const backend_digest = digest([storeIdentity.system, storeIdentity.database_id, RECORD_CONTRACT]);
       if (readiness.status === 'pending') return { scope, status: 'pending', reason: 'index_populating', backend_digest, bounded: false, hits: [] };
       if (readiness.status !== 'ready') return unavailable(readiness.reason === 'chunk_index_missing' ? 'index_missing' : 'index_unavailable', backend_digest);

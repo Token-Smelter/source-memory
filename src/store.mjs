@@ -150,6 +150,19 @@ const OBSERVED_EMBEDDING_STATE = `{${Object.entries(EMBEDDING_STATE).map(([name,
 const UNCHANGED_EMBEDDING_STATE = Object.entries(EMBEDDING_STATE)
   .map(([name, value]) => `coalesce(${value}=row.observed.${name}, ${value} IS NULL AND row.observed.${name} IS NULL)`).join(' AND ');
 
+async function identityIn(tx) {
+  const row = (await tx.run('CALL db.info() YIELD id, name RETURN id, name')).records[0];
+  return { system: 'neo4j', database_id: row.get('id'), database: row.get('name') };
+}
+
+async function chunkLexicalStatusIn(tx, name) {
+  const result = await tx.run('SHOW FULLTEXT INDEXES YIELD name,state WHERE name=$name RETURN state', { name });
+  const state = result.records[0]?.get('state');
+  if (state === 'ONLINE') return { status: 'ready' };
+  if (state === 'POPULATING') return { status: 'pending' };
+  return { status: 'unavailable', reason: !state ? 'chunk_index_missing' : state === 'FAILED' ? 'chunk_index_failed' : 'chunk_index_unavailable' };
+}
+
 export class Neo4jStore {
   constructor(config) {
     requireThat(config && typeof config.uri === 'string', 'database_config_required');
@@ -190,12 +203,7 @@ export class Neo4jStore {
 
   // The database's own store id changes when the database is recreated, so it names this physical store.
   async identity() {
-    return this.transaction('read', tx => this.#identityIn(tx));
-  }
-
-  async #identityIn(tx) {
-    const row = (await tx.run('CALL db.info() YIELD id, name RETURN id, name')).records[0];
-    return { system: 'neo4j', database_id: row.get('id'), database: row.get('name') };
+    return this.transaction('read', identityIn);
   }
 
   async init(target, dimensions = null) {
@@ -678,22 +686,14 @@ export class Neo4jStore {
   }
 
   async chunkLexicalStatus(scope) {
-    return this.transaction('read', tx => this.#chunkLexicalStatusIn(tx, selection(scope).names.chunks));
-  }
-
-  async #chunkLexicalStatusIn(tx, name) {
-    const result = await tx.run('SHOW FULLTEXT INDEXES YIELD name,state WHERE name=$name RETURN state', { name });
-    const state = result.records[0]?.get('state');
-    if (state === 'ONLINE') return { status: 'ready' };
-    if (state === 'POPULATING') return { status: 'pending' };
-    return { status: 'unavailable', reason: !state ? 'chunk_index_missing' : state === 'FAILED' ? 'chunk_index_failed' : 'chunk_index_unavailable' };
+    return this.transaction('read', tx => chunkLexicalStatusIn(tx, selection(scope).names.chunks));
   }
 
   async flatChunkCandidates(scope, query, limit) {
     const sel = selection(scope);
     return this.transaction('read', async tx => {
-      const storeIdentity = await this.#identityIn(tx);
-      const readiness = await this.#chunkLexicalStatusIn(tx, sel.names.chunks);
+      const storeIdentity = await identityIn(tx);
+      const readiness = await chunkLexicalStatusIn(tx, sel.names.chunks);
       if (readiness.status !== 'ready') return { storeIdentity, readiness, rows: [] };
       const result = await tx.run(`CALL db.index.fulltext.queryNodes($index,$query,{limit:$limit}) YIELD node,score
         WHERE node.scope=$scope
