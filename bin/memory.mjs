@@ -8,7 +8,7 @@ import { warmDb } from '../src/warm-db.mjs';
 import { isPoolRequest, serializePoolReply } from '../src/envelope.mjs';
 import { createStreamSink } from '../src/phase-diagnostic.mjs';
 
-const HELP = `source-memory <init|ingest|enrich|index|recall|show|list|status|warm> [--config FILE] --scope SCOPE [--input FILE]
+const HELP = `source-memory <init|ingest|enrich|index|recall|show|list|search|status|warm> [--config FILE] --scope SCOPE [--input FILE]
 
 --config defaults to $SOURCE_MEMORY_CONFIG.
 --scope 'S/**' names the subtree under path scope S for recall, list, status and init; every other command takes one exact scope.
@@ -16,6 +16,7 @@ const HELP = `source-memory <init|ingest|enrich|index|recall|show|list|status|wa
 
 JSON input is read from --input or stdin for ingest/enrich/recall/show.
 index and list accept optional --input only; they never read stdin.
+search requires --input with {"query","limit"} and one exact flat scope; it never reads stdin.
 index takes {"limit":256}; list takes {"kind","status","source","conversation_id","limit","max_bytes","cursor","relations","digests"};
 status takes optional {"capabilities":true}; init/warm need no input. recall, show and list accept "digests":true.
 recall accepts --diagnostic-phases v1: bounded start/end phase markers and one footer line on stderr; stdout is unchanged.
@@ -71,7 +72,7 @@ export async function main(argv = process.argv.slice(2), io = {}) {
   let config;
   let input = {};
   try {
-    requireThat(['init', 'ingest', 'enrich', 'index', 'recall', 'show', 'list', 'status', 'warm'].includes(command), 'unknown_command');
+    requireThat(['init', 'ingest', 'enrich', 'index', 'recall', 'show', 'list', 'search', 'status', 'warm'].includes(command), 'unknown_command');
     const scopes = [];
     for (let i = 0; i < rest.length; i += 2) {
       requireThat(['--config', '--scope', '--input', '--diagnostic-phases', '--db'].includes(rest[i]) && rest[i + 1]
@@ -85,9 +86,12 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     const configPath = options['--config'] ?? process.env.SOURCE_MEMORY_CONFIG;
     requireThat(configPath && options['--scope'], 'config_and_scope_required');
     requireThat(options['--db'] === undefined || (command === 'warm' && options['--db'] === 'v1'), 'invalid_arguments');
+    requireThat(command !== 'search' || options['--input'], 'invalid_arguments');
     config = await fileJson(configPath, 64000);
-    if (options['--input']) input = await fileJson(options['--input'], 4_000_000);
+    if (options['--input']) input = await fileJson(options['--input'], command === 'search' ? 4096 : 4_000_000);
     else if (['ingest', 'enrich', 'recall', 'show'].includes(command)) input = JSON.parse(await readBounded(process.stdin));
+    if (command === 'search') requireThat(input && typeof input === 'object' && !Array.isArray(input)
+      && Object.keys(input).every(key => key === 'query' || key === 'limit'), 'invalid_input');
   } catch (error) { throw markStage(error, 'before_write'); }
   if (command === 'warm' && options['--db']) {
     const memory = new Memory(config, store);
@@ -104,7 +108,8 @@ export async function main(argv = process.argv.slice(2), io = {}) {
   try { memory = new Memory(config, store); } catch (error) { throw markStage(error, 'before_write'); }
   const phases = options['--diagnostic-phases'] ? createStreamSink(stderr) : null;
   try {
-    const result = await memory[command](options['--scope'], input, ...(phases ? [{ phases }] : []));
+    const result = command === 'search' ? await memory.searchFlatChunks(options['--scope'], input)
+      : await memory[command](options['--scope'], input, ...(phases ? [{ phases }] : []));
     const reply = { ok: true, ...result };
     stdout.write(command === 'recall' && isPoolRequest(input) ? serializePoolReply(reply, input.max_chars ?? 24000)
       : `${JSON.stringify(reply)}\n`);

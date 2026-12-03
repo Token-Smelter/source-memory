@@ -3,11 +3,11 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Memory } from '../src/memory.mjs';
-import { cosine, identity, indexNames, namespace } from '../src/core.mjs';
+import { cosine, digest, identity, indexNames, namespace, RECORD_CONTRACT } from '../src/core.mjs';
 import { embeddingIdentity } from '../src/models.mjs';
 import { createMemoryHandlers } from '../pi-extension/memory-process.mjs';
 import { runLiveSmoke } from './live-smoke.mjs';
@@ -154,6 +154,61 @@ export async function runIntegration(database, scratch) {
         SET c.embedding_retry_after=datetime() - duration({seconds:1})`, { scope, turn: original.id }));
       assert.equal((await fixture.index(scope, { limit: 16 })).status, 'ready');
       assert.equal((await fixture.status(scope)).unindexed, 0);
+    });
+    await check('flat chunk search bounds and isolates retained candidates', async () => {
+      const input = { ...turn('flat-fixture', 'A zyzzyva marks this session.'), occurred_at: '2026-01-01T00:00:00Z' };
+      const scopes = ['flat-search-fixture', 'flat-search-foreign'];
+      const writer = new Memory({ scopes: { read: scopes, write: scopes } }, memory.store);
+      for (const scope of scopes) await writer.init(scope);
+      await writer.ingest(scopes[0], input);
+      await writer.ingest(scopes[1], { ...input, conversation_id: 'foreign-session' });
+      const reader = new Memory({ scopes: { read: [scopes[0]], write: [] } }, memory.store);
+      await assert.rejects(reader.searchFlatChunks(scopes[1], { query: 'zyzzyva' }), { code: 'scope_denied' });
+      const reply = await reader.searchFlatChunks(scopes[0], { query: 'zyzzyva', limit: 1 });
+      assert.equal(reply.status, 'ready');
+      assert.equal(reply.hits.length, 1);
+      assert.equal(reply.hits[0].conversation_id, 'conversation');
+      assert.match(reply.hits[0].snippet, /zyzzyva/);
+      assert.ok(reply.hits[0].chunk_id);
+      assert.equal(Date.parse(reply.hits[0].occurred_at), Date.parse(input.occurred_at));
+      const configPath = join(scratch, 'flat-search-config.json');
+      const inputPath = join(scratch, 'flat-search-input.json');
+      await writeFile(configPath, JSON.stringify({ neo4j: database, scopes: reader.config.scopes }), { mode: 0o600 });
+      await writeFile(inputPath, JSON.stringify({ query: 'zyzzyva', limit: 1 }), { mode: 0o600 });
+      const args = ['bin/memory.mjs', 'search', '--scope', scopes[0], '--config', configPath, '--input', inputPath];
+      const cli = await exec(process.execPath, args);
+      assert.deepEqual(JSON.parse(cli.stdout), { ok: true, ...reply });
+      await writeFile(inputPath, JSON.stringify({ query: 'zyzzyva', command: 'init' }));
+      await assert.rejects(exec(process.execPath, args), error => error.code === 1 && error.stdout === ''
+        && JSON.parse(error.stderr).error === 'invalid_input');
+    });
+    await check('search CLI matches the complete golden reply without inference and refuses foreign scope', async () => {
+      const scope = 'fictional-project';
+      const writer = new Memory({ scopes: { read: [scope], write: [scope] }, index_on_write: false }, memory.store);
+      await writer.init(scope);
+      for (const [conversation_id, occurred_at, text] of [
+        ['fixture-dated', '2026-01-01T12:00:00.000Z', 'Quartz markers identify the blue tray.'],
+        ['fixture-undated', null, 'Quartz labels identify the green tray.'],
+      ]) await writer.ingest(scope, { source: 'sourcerer', conversation_id, turn_id: 'fixture-turn', occurred_at,
+        entries: [{ id: 'fixture-entry', role: 'user', text }] });
+      const cfg = join(scratch, 'golden-reader.json'), input = join(scratch, 'golden-query.json');
+      await writeFile(cfg, JSON.stringify({ neo4j: database, scopes: { read: [scope], write: [] } }), { mode: 0o600 });
+      await writeFile(input, JSON.stringify({ query: 'quartz', limit: 2 }), { mode: 0o600 });
+      const args = target => ['bin/memory.mjs', 'search', '--scope', target, '--config', cfg, '--input', input];
+      const golden = JSON.parse(await readFile(new URL('./fixtures/ctrl-k-search-reply.v1.json', import.meta.url), 'utf8'));
+      const backend = await memory.store.identity();
+      const cli = await exec(process.execPath, args(scope), { timeout: 30000 });
+      assert.equal(cli.stderr, '');
+      assert.deepEqual(JSON.parse(cli.stdout), { ...golden, backend_digest: digest(['neo4j', backend.database_id, RECORD_CONTRACT]) });
+      await assert.rejects(exec(process.execPath, args('flat-search-foreign'), { timeout: 30000 }),
+        error => error.code === 1 && error.stdout === '' && JSON.parse(error.stderr).error === 'scope_denied');
+    });
+    await check('Community server refuses graph mutation in a READ transaction', async () => {
+      const probe = 'CREATE (:SMReadModeFixture)';
+      await assert.rejects(memory.store.transaction('read', tx => tx.run(probe)), error =>
+        typeof error.code === 'string' && /AccessMode|Forbidden/.test(error.code));
+      const count = await memory.store.transaction('read', tx => tx.run('MATCH (n:SMReadModeFixture) RETURN count(n) AS count'));
+      assert.equal(count.records[0].get('count'), 0);
     });
     await memory.init('modes');
     await memory.init('packing');

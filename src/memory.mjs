@@ -1,6 +1,6 @@
 import {
   authorize, authorizeSelection, authorizeTarget, CHUNK_MAX_BYTES, chunkEntries, farEndpoint, granted, cosine, fuse, fuseGroups, identity, isNested, isScopeSet, scopePath, SCOPE_SET_MAX, integer, markStage, MemoryError,
-  digest, normalizeEnrichment, normalizeTurn, RECORD_CONTRACT, RECORD_KINDS, RECORD_STATUSES, requireThat, sourceExcerpt, text,
+  digest, lexicalQuery, normalizeEnrichment, normalizeTurn, RECORD_CONTRACT, RECORD_KINDS, RECORD_STATUSES, requireThat, sourceExcerpt, text,
 } from './core.mjs';
 import { POOL_MAX_CHARS, isPoolRequest } from './envelope.mjs';
 import { embed, embeddingIdentity, rerank } from './models.mjs';
@@ -33,6 +33,46 @@ export class Memory {
   }
 
   async close() { await this.store.close(); }
+
+  // Retained candidates only. A host with an independent forget/visibility policy must apply it before publishing hits.
+  async searchFlatChunks(scope, input) {
+    authorize(this.config, scope);
+    requireThat(/^[A-Za-z0-9_-]{1,64}$/.test(scope), 'scope_denied');
+    requireThat(input && (input.per_conversation === undefined || input.per_conversation === 1), 'invalid_input');
+    const query = text(input.query, 256);
+    const limit = integer(input.limit, 10, 1, 20);
+    const lucene = lexicalQuery(query);
+    requireThat(lucene, 'invalid_input');
+    const unavailable = (reason, backend_digest = null) => ({ scope, status: 'unavailable', reason, backend_digest, bounded: false, hits: [] });
+    try {
+      const candidateLimit = limit * 4;
+      const { readiness, storeIdentity, rows: candidates } = await this.store.flatChunkCandidates(scope, lucene, candidateLimit);
+      requireThat(storeIdentity?.system === 'neo4j' && typeof storeIdentity.database_id === 'string' && storeIdentity.database_id.length > 0, 'search_failed');
+      const backend_digest = digest([storeIdentity.system, storeIdentity.database_id, RECORD_CONTRACT]);
+      if (readiness.status === 'pending') return { scope, status: 'pending', reason: 'index_populating', backend_digest, bounded: false, hits: [] };
+      if (readiness.status !== 'ready') return unavailable(readiness.reason === 'chunk_index_missing' ? 'index_missing' : 'index_unavailable', backend_digest);
+      const terms = new Set((query.match(/[\p{L}\p{N}_]+/gu) ?? []).slice(0, 64).map(term => term.toLowerCase()));
+      const conversations = new Set(), hits = [];
+      let bounded = candidates.length >= candidateLimit;
+      for (const row of candidates) {
+        if (typeof row.source !== 'string' || !row.source || typeof row.conversation_id !== 'string' || !row.conversation_id) {
+          bounded = true;
+          continue;
+        }
+        const key = JSON.stringify([row.source, row.conversation_id]);
+        if (conversations.has(key)) continue;
+        if (hits.length === limit) { bounded = true; break; }
+        conversations.add(key);
+        const occurredAt = JSON.parse(row.body).occurred_at;
+        const match = [...row.text.matchAll(/[\p{L}\p{N}_]+/gu)].find(token => terms.has(token[0].toLowerCase()));
+        const start = Math.max(0, (match?.index ?? 0) - 80);
+        const snippet = row.text.slice(start, start + 240).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/gu, '');
+        hits.push({ source: row.source, conversation_id: row.conversation_id, turn_id: row.turn_id, chunk_id: row.chunk_id,
+          score: row.score, snippet, occurred_at: typeof occurredAt === 'string' ? occurredAt : null });
+      }
+      return { scope, status: 'ready', reason: null, backend_digest, bounded, hits };
+    } catch { return unavailable('search_failed'); }
+  }
 
   // A subtree selector prepares the shared tree and labels the subtree's older nodes, so it needs a write grant on the subtree.
   async init(scope) {

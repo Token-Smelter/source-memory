@@ -190,10 +190,12 @@ export class Neo4jStore {
 
   // The database's own store id changes when the database is recreated, so it names this physical store.
   async identity() {
-    return this.transaction('read', async tx => {
-      const row = (await tx.run('CALL db.info() YIELD id, name RETURN id, name')).records[0];
-      return { system: 'neo4j', database_id: row.get('id'), database: row.get('name') };
-    });
+    return this.transaction('read', tx => this.#identityIn(tx));
+  }
+
+  async #identityIn(tx) {
+    const row = (await tx.run('CALL db.info() YIELD id, name RETURN id, name')).records[0];
+    return { system: 'neo4j', database_id: row.get('id'), database: row.get('name') };
   }
 
   async init(target, dimensions = null) {
@@ -676,12 +678,32 @@ export class Neo4jStore {
   }
 
   async chunkLexicalStatus(scope) {
+    return this.transaction('read', tx => this.#chunkLexicalStatusIn(tx, selection(scope).names.chunks));
+  }
+
+  async #chunkLexicalStatusIn(tx, name) {
+    const result = await tx.run('SHOW FULLTEXT INDEXES YIELD name,state WHERE name=$name RETURN state', { name });
+    const state = result.records[0]?.get('state');
+    if (state === 'ONLINE') return { status: 'ready' };
+    if (state === 'POPULATING') return { status: 'pending' };
+    return { status: 'unavailable', reason: !state ? 'chunk_index_missing' : state === 'FAILED' ? 'chunk_index_failed' : 'chunk_index_unavailable' };
+  }
+
+  async flatChunkCandidates(scope, query, limit) {
+    const sel = selection(scope);
     return this.transaction('read', async tx => {
-      const result = await tx.run('SHOW FULLTEXT INDEXES YIELD name,state WHERE name=$name RETURN state', { name: selection(scope).names.chunks });
-      const state = result.records[0]?.get('state');
-      if (state === 'ONLINE') return { status: 'ready' };
-      if (state === 'POPULATING') return { status: 'pending' };
-      return { status: 'unavailable', reason: !state ? 'chunk_index_missing' : state === 'FAILED' ? 'chunk_index_failed' : 'chunk_index_unavailable' };
+      const storeIdentity = await this.#identityIn(tx);
+      const readiness = await this.#chunkLexicalStatusIn(tx, sel.names.chunks);
+      if (readiness.status !== 'ready') return { storeIdentity, readiness, rows: [] };
+      const result = await tx.run(`CALL db.index.fulltext.queryNodes($index,$query,{limit:$limit}) YIELD node,score
+        WHERE node.scope=$scope
+        MATCH (turn:SMTurn {scope:$scope})-[:SM_HAS_CHUNK]->(node)
+        RETURN node.uid AS chunk_id, node.text AS text, turn.uid AS turn_id,
+          turn.source AS source, turn.conversation_id AS conversation_id, turn.body AS body, score
+        ORDER BY score DESC, turn_id, chunk_id LIMIT $limit`, {
+        scope, index: sel.names.chunks, query, limit: neo4j.int(limit),
+      });
+      return { storeIdentity, readiness, rows: result.records.map(row => Object.fromEntries(row.keys.map(key => [key, row.get(key)]))) };
     });
   }
 
