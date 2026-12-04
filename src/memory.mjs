@@ -42,7 +42,6 @@ export class Memory {
     const query = text(input.query, 256);
     const limit = integer(input.limit, 10, 1, 20);
     const lucene = lexicalQuery(query);
-    requireThat(lucene, 'invalid_input');
     const unavailable = (reason, backend_digest = null) => ({ scope, status: 'unavailable', reason, backend_digest, bounded: false, hits: [] });
     try {
       const candidateLimit = limit * 4;

@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { main } from '../bin/memory.mjs';
 import { Memory } from '../src/memory.mjs';
 import { Neo4jStore } from '../src/store.mjs';
 import { digest, RECORD_CONTRACT } from '../src/core.mjs';
@@ -19,9 +23,53 @@ test('exact flat read authorization precedes storage access', async () => {
   for (const denied of ['other', 'fixture/**', 'fixture/child', [scope]]) {
     await assert.rejects(memory.searchFlatChunks(denied, { query: 'quartz' }), { code: 'scope_denied' });
   }
-  for (const input of [{ query: '*.!!' }, { query: 'a'.repeat(257) }, { query: 'a', limit: 21 }, { query: 'a', per_conversation: 2 }]) {
+  for (const input of [{ query: '' }, { query: 'a'.repeat(257) }, { query: 'a', limit: 21 }, { query: 'a', per_conversation: 2 }]) {
     await assert.rejects(memory.searchFlatChunks(scope, input), { code: 'invalid_input' });
   }
+});
+
+async function cliFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'search-cli-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cfg = join(dir, 'config.json'), input = join(dir, 'query.json');
+  await writeFile(cfg, JSON.stringify({ scopes: { read: ['fixture', '-h'], write: [] } }));
+  return async (target, query, store) => {
+    await writeFile(input, JSON.stringify({ query }));
+    let output = '';
+    await main(['search', '--scope', target, '--config', cfg, '--input', input], { store, stdout: { write: s => { output += s; } } });
+    return JSON.parse(output);
+  };
+}
+
+test('zero-token CLI queries observe database identity and readiness without issuing FTS', async t => {
+  const run = await cliFixture(t);
+  for (const [query, state, status, reason] of [['(((', 'ONLINE', 'ready', null], ['"', 'POPULATING', 'pending', 'index_populating'], ['!?', null, 'unavailable', 'index_missing']]) {
+    const statements = [];
+    const store = Object.assign(Object.create(Neo4jStore.prototype), { close: async () => {}, transaction(mode, fn) {
+      assert.equal(mode, 'read');
+      return fn({ async run(q) {
+        statements.push(q.split(' ')[0]);
+        if (q.startsWith('CALL db.info')) return { records: [{ get: k => k === 'id' ? 'fixture-db' : 'neo4j' }] };
+        if (q.startsWith('SHOW FULLTEXT')) return { records: state ? [{ get: () => state }] : [] };
+        assert.fail('empty FTS query');
+      } });
+    } });
+    assert.deepEqual(await run(scope, query, store), { ok: true, scope, status, reason, backend_digest: backendDigest, bounded: false, hits: [] });
+    assert.deepEqual(statements, ['CALL', 'SHOW']);
+  }
+});
+
+test('help in option position displays usage; help-shaped scope values require authorization', async t => {
+  let help = '';
+  await main(['search', '--help'], { stdout: { write: s => { help += s; } } });
+  assert.match(help, /source-memory </);
+  const run = await cliFixture(t);
+  let reads = 0;
+  const store = { close: async () => {}, flatChunkCandidates: async () => { reads++; return ready([]); } };
+  await assert.rejects(run('--help', 'quartz', store), { code: 'scope_denied' });
+  assert.equal(reads, 0);
+  assert.equal((await run('-h', 'quartz', store)).scope, '-h');
+  assert.equal(reads, 1);
 });
 
 test('one capped literal search with deduplication, provenance and bounded snippets', async () => {

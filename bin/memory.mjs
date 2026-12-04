@@ -63,7 +63,7 @@ const closeQuietly = memory => memory.close().catch(() => {});
 // `io` lets tests supply a store and capture the streams; the CLI passes nothing.
 export async function main(argv = process.argv.slice(2), io = {}) {
   const { store, stdout = process.stdout, stderr = process.stderr } = io;
-  if (!argv.length || argv.includes('--help') || argv.includes('-h')) {
+  if (!argv.length || argv[0] === '--help' || argv[0] === '-h') {
     stdout.write(HELP);
     return;
   }
@@ -75,6 +75,10 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     requireThat(['init', 'ingest', 'enrich', 'index', 'recall', 'show', 'list', 'search', 'status', 'warm'].includes(command), 'unknown_command');
     const scopes = [];
     for (let i = 0; i < rest.length; i += 2) {
+      if (rest[i] === '--help' || rest[i] === '-h') {
+        stdout.write(HELP);
+        return;
+      }
       requireThat(['--config', '--scope', '--input', '--diagnostic-phases', '--db'].includes(rest[i]) && rest[i + 1]
         && (rest[i] === '--scope' || !options[rest[i]]), 'invalid_arguments');
       if (rest[i] === '--scope') scopes.push(rest[i + 1]);

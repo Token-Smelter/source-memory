@@ -200,8 +200,15 @@ export async function runIntegration(database, scratch) {
       const cli = await exec(process.execPath, args(scope), { timeout: 30000 });
       assert.equal(cli.stderr, '');
       assert.deepEqual(JSON.parse(cli.stdout), { ...golden, backend_digest: digest(['neo4j', backend.database_id, RECORD_CONTRACT]) });
-      await assert.rejects(exec(process.execPath, args('flat-search-foreign'), { timeout: 30000 }),
-        error => error.code === 1 && error.stdout === '' && JSON.parse(error.stderr).error === 'scope_denied');
+      await writeFile(input, JSON.stringify({ query: '(((', limit: 2 }));
+      const empty = await exec(process.execPath, args(scope), { timeout: 30000 });
+      assert.equal(empty.stderr, '');
+      assert.deepEqual(JSON.parse(empty.stdout), { ok: true, scope, status: 'ready', reason: null, bounded: false,
+        hits: [], backend_digest: digest(['neo4j', backend.database_id, RECORD_CONTRACT]) });
+      for (const denied of ['flat-search-foreign', '-h', '--help']) {
+        await assert.rejects(exec(process.execPath, args(denied), { timeout: 30000 }),
+          error => error.code === 1 && error.stdout === '' && JSON.parse(error.stderr).error === 'scope_denied');
+      }
     });
     await check('Community server refuses graph mutation in a READ transaction', async () => {
       const probe = 'CREATE (:SMReadModeFixture)';

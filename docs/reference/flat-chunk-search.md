@@ -5,7 +5,7 @@
 | Input | Meaning |
 |---|---|
 | `scope` | One exact scope, 1–64 ASCII letters, digits, underscores or hyphens. No subtree or set. |
-| `query` | Literal text, at most 256 characters. Up to 64 word tokens are matched as alternatives. Operators in the input are not interpreted and the final word is not prefix-matched. |
+| `query` | Literal text, at most 256 characters. Up to 64 word tokens are matched as alternatives. Operators in the input are not interpreted and the final word is not prefix-matched. For nonempty input with no word tokens, report the observed backend identity and index readiness with no hits; do not run a full-text query. |
 | `limit` | 1–20 conversations, default 10. |
 | `per_conversation` | Omit or set to 1. Grouping uses `source` plus `conversation_id`. |
 
@@ -25,6 +25,6 @@ Invalid inputs and unauthorized scopes throw `invalid_input` and `scope_denied` 
 source-memory search --scope example --config config.json --input query.json
 ```
 
-The input file is required; stdin is not read. It must be a JSON object with `query` and optional `limit` only. The CLI adds `ok: true` to the reply, including `pending` and `unavailable`. Invalid requests follow the ordinary CLI error and exit conventions. A trusted host must choose the subcommand, scope and paths; this CLI is not itself a search-only service.
+The input file is required; stdin is not read. A value following `--scope` is a scope name even when spelled `-h` or `--help`; it requires the same read grant as any other scope. It must be a JSON object with `query` and optional `limit` only. The CLI adds `ok: true` to the reply, including `pending` and `unavailable`. Invalid requests follow the ordinary CLI error and exit conventions. A trusted host must choose the subcommand, scope and paths; this CLI is not itself a search-only service.
 
 **Visibility:** this returns retained candidates, not permission to display them. If the host has a forget or visibility policy, it must verify each candidate with its authoritative source before publishing anything. An unknown identity or unavailable authority is not permission. In a read-only host, use a dedicated database reader and a configuration with one exact read grant, no write grants, and no model endpoints. Application scope grants do not replace database privileges.

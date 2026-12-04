@@ -694,7 +694,7 @@ export class Neo4jStore {
     return this.transaction('read', async tx => {
       const storeIdentity = await identityIn(tx);
       const readiness = await chunkLexicalStatusIn(tx, sel.names.chunks);
-      if (readiness.status !== 'ready') return { storeIdentity, readiness, rows: [] };
+      if (readiness.status !== 'ready' || !query) return { storeIdentity, readiness, rows: [] };
       const result = await tx.run(`CALL db.index.fulltext.queryNodes($index,$query,{limit:$limit}) YIELD node,score
         WHERE node.scope=$scope
         MATCH (turn:SMTurn {scope:$scope})-[:SM_HAS_CHUNK]->(node)
