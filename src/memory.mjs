@@ -24,6 +24,8 @@ async function immutableRead(reads, scope, kind, id, load) {
   return structuredClone(snapshot);
 }
 
+import { prepareFlat, searchFlat } from './shared-flat-search.mjs';
+
 export class Memory {
   constructor(config, store = null) {
     this.config = config;
@@ -33,6 +35,9 @@ export class Memory {
   }
 
   async close() { await this.store.close(); }
+
+  async prepareSharedFlatSearch(scope, { batch } = {}) { return prepareFlat(this.config, this.store, scope, batch); }
+  async searchSharedFlatChunks(scopes, input) { return searchFlat(this.config, this.store, scopes, input); }
 
   // Retained candidates only. A host with an independent forget/visibility policy must apply it before publishing hits.
   async searchFlatChunks(scope, input) {

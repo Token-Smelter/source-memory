@@ -1,4 +1,5 @@
 import neo4j from 'neo4j-driver';
+import { flatToken } from './shared-flat-search.mjs';
 import { passthrough } from './phase-diagnostic.mjs';
 import {
   CHUNK_MAX_BYTES, digest, identity, indexNames, integer, isNested, isScopeSet, markStage, MemoryError, namespace, OUTCOME_REFERENT_KINDS, requireThat, scopePath, scopeTerm,
@@ -214,6 +215,7 @@ export class Neo4jStore {
       await this.transaction('write', tx => tx.run(`CREATE CONSTRAINT ${label.toLowerCase()}_uid IF NOT EXISTS FOR (n:${label}) REQUIRE n.uid IS UNIQUE`));
     }
     await this.transaction('write', tx => tx.run('CREATE INDEX smturn_lineage IF NOT EXISTS FOR (n:SMTurn) ON (n.scope, n.source, n.conversation_id, n.parent_turn_id)'));
+    await this.transaction('write', tx => tx.run('CREATE CONSTRAINT sm_shared_flat_scope_v1 IF NOT EXISTS FOR (m:SMFlatSearchScopeV1) REQUIRE m.scope IS UNIQUE'));
     const ns = namespace(scope);
     const names = indexNames(scope);
     await this.transaction('write', tx => tx.run(`CREATE FULLTEXT INDEX ${names.turns} IF NOT EXISTS FOR (n:${ns}Turn) ON EACH [n.text]`));
@@ -345,6 +347,13 @@ export class Neo4jStore {
     const hash = digest({ ...placed, parent_turn_id: null });
     const accepted = [hash, digest(turn)];
     return this.atomicWrite(async tx => {
+      // Even the first retain must serialize with enrollment, before either side observes missing coverage.
+      let enrolled = false;
+      if (/^[A-Za-z0-9_-]{1,64}$/.test(scope)) {
+        await tx.run('MERGE (m:SMFlatSearchScopeV1 {scope:$scope}) SET m.write_lock=true REMOVE m.write_lock', { scope });
+        const state = await tx.run('MATCH (m:SMFlatSearchScopeV1 {scope:$scope}) RETURN m.enrolled AS enrolled', { scope });
+        enrolled = state.records.length === 1 && state.records[0].get('enrolled') === true;
+      }
       const { Turn: turnLabels, Chunk: chunkLabels } = await writeLabels(tx, scope, ['Turn', 'Chunk']);
       // Lineage properties exist only on turns ingested with them; older turns are never backfilled.
       const result = await tx.run(`MERGE (t:SMTurn {uid:$uid})
@@ -364,7 +373,9 @@ export class Neo4jStore {
         const rows = chunks.map(chunk => ({ ...chunk, uid: identity('chunk', scope, uid, chunk.ordinal), turn_uid: uid, scope,
           ...(chunkLabels.terms === null ? {} : { scope_terms: chunkLabels.terms }) }));
         await tx.run(`MATCH (t:SMTurn {uid:$uid}) UNWIND $rows AS row
-          CREATE (c:SMChunk:${chunkLabels.labels}) SET c = row CREATE (t)-[:SM_HAS_CHUNK]->(c)`, { uid, rows });
+          CREATE (c:SMChunk:${chunkLabels.labels}) SET c = row CREATE (t)-[:SM_HAS_CHUNK]->(c)
+          FOREACH (_ IN CASE WHEN $enrolled THEN [1] ELSE [] END | SET c:SMSharedFlatChunkV1, c.flat_token=$flatToken)`,
+        { uid, rows, enrolled, flatToken: flatToken(scope) });
         await tx.run('MATCH (t:SMTurn {uid:$uid}) SET t.chunked=true', { uid });
       }
       return { id: uid, replayed, retained: true };
