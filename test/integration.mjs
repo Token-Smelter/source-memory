@@ -221,7 +221,8 @@ export async function runIntegration(database, scratch) {
       const generation = 'b'.repeat(64);
       await memory.store.transaction('write', tx => tx.run('CREATE (:SMSearchGeneration {slot:1,generation:$generation})', { generation }));
       assert.equal((await reader.searchSharedFlatChunks(scopes.slice(0, 2), { query: 'quartz' })).status, 'unavailable');
-      for (const s of scopes) {
+      // Prepare the empty excluded scope first so POPULATING cannot explain the pending page below.
+      const drain = async s => {
         let status;
         for (let i = 0; i < 100; i++) {
           status = (await writer.prepareSharedFlatSearch(s, { batch: 1 })).status;
@@ -229,7 +230,32 @@ export async function runIntegration(database, scratch) {
           await new Promise(resolve => setTimeout(resolve, 50));
         }
         assert.equal(status, 'ready');
-      }
+      };
+      await drain(scopes[2]);
+      // Pause a real compatible retain after writing but before commit. Start enrollment on a
+      // separate session, then release the retain while the enrollment write is outstanding.
+      let held, release, dispatched;
+      const entered = new Promise(resolve => { held = resolve; });
+      const unlock = new Promise(resolve => { release = resolve; });
+      const attempted = new Promise(resolve => { dispatched = resolve; });
+      const delayed = Object.create(memory.store);
+      delayed.atomicWrite = fn => memory.store.atomicWrite(async tx => {
+        const result = await fn(tx); held(); await unlock; return result;
+      });
+      const enrolling = Object.create(memory.store);
+      enrolling.transaction = (mode, fn) => memory.store.transaction(mode, tx => fn({ run(...args) {
+        const promise = tx.run(...args); dispatched(); return promise;
+      } }));
+      const crossing = new Memory(writer.config, delayed).ingest(scopes[0], { ...turn('crossing', 'legacy crossing retain'), conversation_id: 'crossing' });
+      await Promise.race([entered, crossing.then(() => { throw Error('missing retain barrier'); })]);
+      const enroll = new Memory(writer.config, enrolling).prepareSharedFlatSearch(scopes[0], { batch: 1 });
+      try { await Promise.race([attempted, enroll]); } finally { release(); }
+      await crossing;
+      assert.equal((await enroll).status, 'pending');
+      assert.equal((await reader.searchSharedFlatChunks([scopes[0]], { query: 'legacy' })).status, 'unavailable');
+      await drain(scopes[0]); await drain(scopes[1]);
+      const retained = await reader.searchSharedFlatChunks([scopes[0]], { query: 'legacy OR quartz' });
+      assert.deepEqual(retained.hits.map(h => h.conversation_id).sort(), ['crossing','first','legacy']);
       await retain(scopes[1], 'second', 'quartz somewhere else in a much longer phrase');
       await retain(scopes[2], 'excluded', 'quartz quartz quartz quartz quartz');
       const all = await writer.searchSharedFlatChunks(scopes, { query: 'quartz', limit: 2 });
@@ -243,6 +269,21 @@ export async function runIntegration(database, scratch) {
       const backend_digest = digest(['neo4j', database_id, RECORD_CONTRACT]);
       for (const query of ['unmatched', '(((']) assert.deepEqual(await reader.searchSharedFlatChunks(allowed, { query }),
         { status: 'ready', backend_digest, generation, hits: [] });
+      assert.ok(hit.hits.every(h => all.hits[0].score > h.score));
+      // A conflicting same-scope parent cannot stand in for the recorded chunk owner.
+      await memory.store.transaction('write', tx => tx.run(`MATCH (c:SMChunk {uid:$chunk}),(other:SMTurn {scope:$scope,conversation_id:'legacy'}) CREATE (other)-[:SM_HAS_CHUNK]->(c)`, { chunk: hit.hits.find(h => h.scope === scopes[0]).chunk_id, scope: scopes[0] }));
+      assert.deepEqual((await reader.searchSharedFlatChunks(allowed, { query: 'quartz' })).hits.map(h => h.scope), [scopes[1]]);
+      await memory.store.transaction('write', tx => tx.run(`MATCH (c:SMChunk {scope:$scope}) SET c.turn_uid='wrong'`, { scope: scopes[1] }));
+      assert.deepEqual((await reader.searchSharedFlatChunks(allowed, { query: 'quartz' })).hits, []);
+      await memory.store.transaction('write', tx => tx.run(`MATCH (t:SMTurn {scope:$scope}) REMOVE t.conversation_id`, { scope: scopes[0] }));
+      assert.deepEqual((await reader.searchSharedFlatChunks(allowed, { query: 'legacy' })).hits, []);
+      await memory.store.transaction('write', tx => tx.run('MATCH (s:SMSearchGeneration {slot:1}) SET s.generation=$g', { g: 'e'.repeat(64) }));
+      assert.equal((await reader.searchSharedFlatChunks(allowed, { query: 'legacy' })).status, 'unavailable');
+      await memory.store.transaction('write', tx => tx.run('MATCH (s:SMSearchGeneration {slot:1}) SET s.generation=$generation', { generation }));
+      await memory.store.transaction('write', tx => tx.run('DROP INDEX sm_shared_flat_chunk_v1'));
+      await memory.store.transaction('write', tx => tx.run('CREATE FULLTEXT INDEX sm_shared_flat_chunk_v1 FOR (n:SMWrongFlatFixture) ON EACH [n.text,n.flat_token]'));
+      assert.equal((await writer.prepareSharedFlatSearch(scopes[0])).status, 'unavailable');
+      assert.equal((await reader.searchSharedFlatChunks([scopes[0]], { query: 'legacy' })).status, 'unavailable');
       await memory.store.transaction('write', tx => tx.run('CREATE (:SMSearchGeneration {slot:1,generation:$generation})', { generation }));
       assert.deepEqual(await reader.searchSharedFlatChunks(allowed, { query: 'quartz' }),
         { status: 'unavailable', backend_digest, generation: null, hits: [] });
