@@ -1,4 +1,5 @@
 import neo4j from 'neo4j-driver';
+import { flatToken } from './shared-flat-search.mjs';
 import { passthrough } from './phase-diagnostic.mjs';
 import {
   CHUNK_MAX_BYTES, digest, identity, indexNames, integer, isNested, isScopeSet, markStage, MemoryError, namespace, OUTCOME_REFERENT_KINDS, requireThat, scopePath, scopeTerm,
@@ -364,7 +365,10 @@ export class Neo4jStore {
         const rows = chunks.map(chunk => ({ ...chunk, uid: identity('chunk', scope, uid, chunk.ordinal), turn_uid: uid, scope,
           ...(chunkLabels.terms === null ? {} : { scope_terms: chunkLabels.terms }) }));
         await tx.run(`MATCH (t:SMTurn {uid:$uid}) UNWIND $rows AS row
-          CREATE (c:SMChunk:${chunkLabels.labels}) SET c = row CREATE (t)-[:SM_HAS_CHUNK]->(c)`, { uid, rows });
+          CREATE (c:SMChunk:${chunkLabels.labels}) SET c = row CREATE (t)-[:SM_HAS_CHUNK]->(c)
+          WITH c OPTIONAL MATCH (m:SMFlatSearchScopeV1 {scope:$scope})
+          FOREACH (_ IN CASE WHEN m IS NULL THEN [] ELSE [1] END | SET c:SMSharedFlatChunkV1, c.flat_token=$flatToken)`,
+        { uid, rows, scope, flatToken: flatToken(scope) });
         await tx.run('MATCH (t:SMTurn {uid:$uid}) SET t.chunked=true', { uid });
       }
       return { id: uid, replayed, retained: true };

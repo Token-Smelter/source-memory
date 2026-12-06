@@ -210,6 +210,43 @@ export async function runIntegration(database, scratch) {
           error => error.code === 1 && error.stdout === '' && JSON.parse(error.stderr).error === 'scope_denied');
       }
     });
+    await check('shared flat search applies exact scope terms before top-K and returns metadata on empty', async () => {
+      const scopes = ['flat-A', 'flat-a', 'flatX'];
+      const writer = new Memory({ scopes: { read: scopes, write: scopes }, index_on_write: false }, memory.store);
+      const reader = new Memory({ scopes: { read: scopes.slice(0, 2), write: [] } }, memory.store);
+      for (const s of scopes) await writer.init(s);
+      const retain = (s, id, value) => writer.ingest(s, { ...turn(id, value), conversation_id: id });
+      await retain(scopes[0], 'first', 'quartz among many other words in the tray');
+      await retain(scopes[0], 'legacy', 'legacy text');
+      const generation = 'b'.repeat(64);
+      await memory.store.transaction('write', tx => tx.run('CREATE (:SMSearchGeneration {slot:1,generation:$generation})', { generation }));
+      assert.equal((await reader.searchSharedFlatChunks(scopes.slice(0, 2), { query: 'quartz' })).status, 'unavailable');
+      for (const s of scopes) {
+        let status;
+        for (let i = 0; i < 100; i++) {
+          status = (await writer.prepareSharedFlatSearch(s, { batch: 1 })).status;
+          if (status !== 'pending') break;
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        assert.equal(status, 'ready');
+      }
+      await retain(scopes[1], 'second', 'quartz somewhere else in a much longer phrase');
+      await retain(scopes[2], 'excluded', 'quartz quartz quartz quartz quartz');
+      const all = await writer.searchSharedFlatChunks(scopes, { query: 'quartz', limit: 2 });
+      assert.equal(all.hits[0]?.scope, scopes[2], 'excluded project would win an unrestricted top-K');
+      const allowed = scopes.slice(0, 2);
+      const hit = await reader.searchSharedFlatChunks(allowed, { query: 'quartz', limit: 2 });
+      assert.equal(hit.status, 'ready');
+      assert.deepEqual(hit.hits.map(h => h.scope).sort(), [...allowed].sort());
+      await assert.rejects(reader.searchSharedFlatChunks(scopes, { query: 'quartz' }), { code: 'scope_denied' });
+      const { database_id } = await memory.store.identity();
+      const backend_digest = digest(['neo4j', database_id, RECORD_CONTRACT]);
+      for (const query of ['unmatched', '(((']) assert.deepEqual(await reader.searchSharedFlatChunks(allowed, { query }),
+        { status: 'ready', backend_digest, generation, hits: [] });
+      await memory.store.transaction('write', tx => tx.run('CREATE (:SMSearchGeneration {slot:1,generation:$generation})', { generation }));
+      assert.deepEqual(await reader.searchSharedFlatChunks(allowed, { query: 'quartz' }),
+        { status: 'unavailable', backend_digest, generation: null, hits: [] });
+    });
     await check('Community server refuses graph mutation in a READ transaction', async () => {
       const probe = 'CREATE (:SMReadModeFixture)';
       await assert.rejects(memory.store.transaction('read', tx => tx.run(probe)), error =>
