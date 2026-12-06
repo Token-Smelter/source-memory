@@ -232,6 +232,41 @@ export async function runIntegration(database, scratch) {
         assert.equal(status, 'ready');
       };
       await drain(scopes[2]);
+      // One page suffices here. Observe the server-side lock wait before allowing the
+      // crossing retain to commit, rather than relying on a client dispatch or a sleep.
+      const oneScope = 'one-page-enrollment';
+      const oneConfig = { scopes: { read: [oneScope], write: [oneScope] }, index_on_write: false };
+      const one = new Memory(oneConfig, memory.store);
+      await one.init(oneScope);
+      await one.ingest(oneScope, { ...turn('prior', 'onepage witness'), conversation_id: 'prior' });
+      let began, resume;
+      const beforeCommit = new Promise(resolve => { began = resolve; });
+      const canCommit = new Promise(resolve => { resume = resolve; });
+      const heldStore = Object.create(memory.store);
+      heldStore.atomicWrite = fn => memory.store.atomicWrite(async tx => {
+        const result = await fn(tx); began(); await canCommit; return result;
+      });
+      const hold = new Memory(oneConfig, heldStore).ingest(oneScope, { ...turn('concurrent', 'onepage witness'), conversation_id: 'concurrent' });
+      await Promise.race([beforeCommit, hold.then(() => { throw Error('retain never held'); })]);
+      const firstPage = one.prepareSharedFlatSearch(oneScope, { batch: 8 });
+      const completed = Promise.allSettled([hold, firstPage]);
+      try {
+        let blocked = false;
+        const until = Date.now() + 8000;
+        while (!blocked && Date.now() < until) {
+          const waiting = await memory.store.transaction('read', tx => tx.run(`SHOW TRANSACTIONS YIELD currentQuery, parameters, status
+            WHERE status STARTS WITH 'Blocked' AND currentQuery STARTS WITH 'MATCH (m:SMFlatSearchScopeV1'
+              AND parameters.scope=$scope RETURN count(*) AS n`, { scope: oneScope }));
+          blocked = waiting.records[0].get('n') === 1;
+          if (!blocked) await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        assert.ok(blocked, 'first enrollment did not wait on the held retain for this exact scope');
+      } finally { resume(); await completed; }
+      await hold;
+      assert.equal((await firstPage).status, 'ready');
+      const firstRead = await one.searchSharedFlatChunks([oneScope], { query: 'onepage' });
+      assert.equal(firstRead.status, 'ready');
+      assert.deepEqual(firstRead.hits.map(h => h.conversation_id).sort(), ['concurrent', 'prior']);
       // Pause a real compatible retain after writing but before commit. Start enrollment on a
       // separate session, then release the retain while the enrollment write is outstanding.
       let held, release, dispatched;
